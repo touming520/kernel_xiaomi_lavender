@@ -60,33 +60,56 @@ jobs:
           if [ -f stock.config ]; then
             echo "=== using stock.config (from ROM boot.img) ==="
             cp stock.config out/.config
-            # stock.config 来自原厂 4.4.205（Predator）：它把 BPF_SYSCALL 关了，
-            # 而这份 4.4.302 源码在 CONFIG_BPF_SYSCALL=n 的 stub 分支里用了 ERR_PTR
-            # 却没 include <linux/err.h>，clang 直接报 implicit-function-declaration。
-            # 按 Aghisna 自带 defconfig 的取值把这几项开回来（作者验证过的组合）。
+            # 两步调和：
+            # 1) 原厂 4.4.205 配置里没有的选项（Aghisna 4.4.302 源码新增的，如 STUNE_ASSIST），
+            #    olddefconfig 会给默认 n，但源码没做条件编译保护，一关就报错
+            #    （kernel/sched/tune.c 引用 boost_write_wrapper 未定义）。
+            #    所以把自带的 lavender_defconfig 中显式 =y 而原厂配置里查无此项的全补上。
+            # 2) 原厂显式关掉、但源码 stub 分支有缺陷必须开的几项（BPF_SYSCALL 的 stub 用了 ERR_PTR 却没 include err.h）。
             python3 - <<'PY'
           import re
-          p = "out/.config"
-          s = open(p, encoding="utf-8", errors="replace").read()
-          want = {
-              "CONFIG_BPF_SYSCALL": "y",
-              "CONFIG_CGROUP_BPF": "y",
-              "CONFIG_OVERLAY_FS": "y",
-              "CONFIG_KPROBES": "y",
-          }
-          for k, v in want.items():
-              if re.search(rf"^# {k} is not set$", s, re.M):
-                  s = re.sub(rf"^# {k} is not set$", f"{k}={v}", s, flags=re.M)
-              elif re.search(rf"^{k}=", s, re.M):
-                  s = re.sub(rf"^{k}=.*$", f"{k}={v}", s, flags=re.M)
+
+          def parse(text):
+              d = {}
+              for line in text.splitlines():
+                  m = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(\S+)", line)
+                  if m:
+                      d[m.group(1)] = m.group(2)
+                      continue
+                  m = re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set", line)
+                  if m:
+                      d[m.group(1)] = "n"
+              return d
+
+          cfg_path = "out/.config"
+          text = open(cfg_path, encoding="utf-8", errors="replace").read()
+          stock = parse(text)
+          agh = parse(open("arch/arm64/configs/lavender_defconfig", encoding="utf-8", errors="replace").read())
+
+          added = []
+          for k, v in agh.items():
+              if v not in ("y", "m"):
+                  continue
+              if stock.get(k) is None:  # 原厂配置里根本没这一项
+                  text += "\n" + k + "=" + v + "\n"
+                  added.append(k)
+          print("added agh-only options:", len(added))
+          print("  " + " ".join(added))
+
+          for k in ("CONFIG_BPF_SYSCALL", "CONFIG_CGROUP_BPF", "CONFIG_OVERLAY_FS", "CONFIG_KPROBES"):
+              if re.search(r"^# " + k + r" is not set$", text, re.M):
+                  text = re.sub(r"^# " + k + r" is not set$", k + "=y", text, flags=re.M)
+              elif re.search(r"^" + k + r"=", text, re.M):
+                  text = re.sub(r"^" + k + r"=.*$", k + "=y", text, flags=re.M)
               else:
-                  s += f"\n{k}={v}\n"
-              print("forced", k, "=", v)
-          open(p, "w", encoding="utf-8").write(s)
+                  text += "\n" + k + "=y\n"
+              print("forced", k, "= y")
+
+          open(cfg_path, "w", encoding="utf-8").write(text)
           PY
             make O=out ARCH=arm64 olddefconfig 2>&1 | tee defconfig.log
             echo "=== verify key options ==="
-            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|SND_SOC_SDM660_COMMON|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|LOCALVERSION|BPF_SYSCALL|CGROUP_BPF|OVERLAY_FS)=" out/.config || true
+            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|SND_SOC_SDM660_COMMON|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|STUNE_ASSIST|LOCALVERSION|BPF_SYSCALL|CGROUP_BPF|OVERLAY_FS)=" out/.config || true
           else
             echo "=== stock.config not found, fallback to lavender_defconfig ==="
             make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
