@@ -40,13 +40,27 @@ jobs:
           grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION|LOCALVERSION)' Makefile | head
           ls stock.config 2>/dev/null || true
 
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip \
+            gcc make perl python3 git curl
+          # clang 12.0.6 预编译包依赖 libtinfo5 / libncurses5（ubuntu-22.04 默认没有）
+          sudo apt-get install -y libtinfo5 libncurses5 || true
+          echo "=== kit/ (workflow repo) ==="
+          ls -la "$GITHUB_WORKSPACE/kit" | head -20
+          test -f "$GITHUB_WORKSPACE/kit/stock.config" && echo "stock.config: $(stat -c%s "$GITHUB_WORKSPACE/kit/stock.config") bytes" || echo "WARNING: kit/stock.config missing"
+
       # 原厂 .circleci/build.sh 用的就是 sohamxda7/llvm-stable（默认分支 aosp-12.0.6 = clang 12.0.6）和它的 gcc64/gcc32
       - name: Clone toolchain (clang 12.0.6 + gcc64 + gcc32)
         run: |
+          set -x
           git clone --depth=1 https://github.com/sohamxda7/llvm-stable clang
           git clone --depth=1 -b gcc64 https://github.com/sohamxda7/llvm-stable gcc
           git clone --depth=1 -b gcc32 https://github.com/sohamxda7/llvm-stable gcc32
           ./clang/bin/clang --version | head -1
+          ldd ./clang/bin/clang | grep -i "not found" || echo "clang deps OK"
 
       - name: Clone AnyKernel3 + SukiSU
         run: |
@@ -96,6 +110,7 @@ jobs:
       - name: Configure kernel (stock.config + SukiSU)
         working-directory: src
         run: |
+          exec > >(tee "$GITHUB_WORKSPACE/defconfig.log") 2>&1
           set -eo pipefail
           mkdir -p out
           if [ -f "$GITHUB_WORKSPACE/kit/stock.config" ]; then
@@ -123,7 +138,7 @@ jobs:
 
           open(p, "w", encoding="utf-8").write(t)
           PY
-          make O=out ARCH=arm64 olddefconfig 2>&1 | tee "$GITHUB_WORKSPACE/defconfig.log"
+          make O=out ARCH=arm64 olddefconfig
           echo "=== verify key options ==="
           grep -E "^CONFIG_(KSU|KSU_TAMPER_SYSCALL_TABLE|KSU_HACK_ARM64_BRANCH_LINK|KSU_SUSFS|SECURITY_SELINUX|SECCOMP|KALLSYMS|KALLSYMS_ALL|MODULES|LOCALVERSION|SND_SOC_660|FINGERPRINT_FPC1020|FINGERPRINT_GF3208)=" out/.config || true
           grep -n "kernelsu" drivers/Makefile drivers/Kconfig || true
@@ -132,7 +147,8 @@ jobs:
       - name: Build kernel
         working-directory: src
         run: |
-          set -o pipefail
+          exec > >(tee "$GITHUB_WORKSPACE/build.log") 2>&1
+          set -eo pipefail
           export ARCH=arm64
           export SUBARCH=arm64
           export KBUILD_BUILD_USER=sohamsen
@@ -151,7 +167,7 @@ jobs:
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android- \
             CROSS_COMPILE_ARM32=arm-linux-androideabi- \
-            V=0 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            V=0
 
           test -s out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/Image.gz-dtb
