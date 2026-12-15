@@ -31,9 +31,11 @@ jobs:
       - name: Clone AnyKernel3 (lavender branch)
         run: git clone --depth=1 -b lavender https://github.com/RooGhz720/AnyKernel3 AnyKernel
 
-      # 作者的 lavender anykernel.sh 写了 supported.versions=10 - 13，
-      # 装在 Android 14 上会被 AK3 的版本检查直接拦掉，这里放宽到 14
-      - name: Allow Android 14 in anykernel.sh
+      # 改 anykernel.sh 两处：
+      # 1) supported.versions=10 - 13 → 10 - 14（不然 AK3 在 Android 14 上直接中止）
+      # 2) ramdisk_compression=lz4-l → none（原厂内核 CONFIG_RD_LZ4 未开，不能解 LZ4 initramfs；
+      #    lz4 重打包会导致内核解不开 ramdisk 而 panic 循环重启）
+      - name: Patch anykernel.sh
         run: |
           python3 - <<'PY'
           import re
@@ -41,9 +43,11 @@ jobs:
           s = open(p, encoding="utf-8").read()
           s2 = re.sub(r"supported\.versions=[^;\n]*", "supported.versions=10 - 14", s)
           assert s2 != s, "supported.versions not found"
-          open(p, "w", encoding="utf-8").write(s2)
-          for line in s2.splitlines():
-              if "supported.versions" in line or "kernel.string" in line:
+          s3 = re.sub(r"ramdisk_compression=[^;\s]*", "ramdisk_compression=none", s2)
+          assert s3 != s2, "ramdisk_compression not found"
+          open(p, "w", encoding="utf-8").write(s3)
+          for line in s3.splitlines():
+              if "supported.versions" in line or "kernel.string" in line or "ramdisk_compression" in line:
                   print(line.strip())
           PY
 
