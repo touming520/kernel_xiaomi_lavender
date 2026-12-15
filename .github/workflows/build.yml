@@ -51,6 +51,23 @@ jobs:
                   print(line.strip())
           PY
 
+      # 如果仓库根目录放了 stock.config（从用户 ROM 的 boot.img 里提取的原厂 .config），
+      # 就用它配 4.4.302 源码，恢复相机/指纹/音频/性能等原厂驱动项；
+      # 没放就退回项目自带的 lavender_defconfig。
+      - name: Configure kernel
+        run: |
+          mkdir -p out
+          if [ -f stock.config ]; then
+            echo "=== using stock.config (from ROM boot.img) ==="
+            cp stock.config out/.config
+            make O=out ARCH=arm64 olddefconfig 2>&1 | tee defconfig.log
+            echo "=== verify key options ==="
+            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|LOCALVERSION)=" out/.config || true
+          else
+            echo "=== stock.config not found, fallback to lavender_defconfig ==="
+            make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
+          fi
+
       - name: Build kernel
         run: |
           set -o pipefail
@@ -63,9 +80,6 @@ jobs:
           echo "=== toolchain ==="
           clang --version || true
           nproc
-
-          echo "=== defconfig ==="
-          make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
 
           echo "=== build ==="
           make -j"$(nproc)" O=out ARCH=arm64 \
