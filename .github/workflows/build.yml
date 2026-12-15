@@ -60,9 +60,33 @@ jobs:
           if [ -f stock.config ]; then
             echo "=== using stock.config (from ROM boot.img) ==="
             cp stock.config out/.config
+            # stock.config 来自原厂 4.4.205（Predator）：它把 BPF_SYSCALL 关了，
+            # 而这份 4.4.302 源码在 CONFIG_BPF_SYSCALL=n 的 stub 分支里用了 ERR_PTR
+            # 却没 include <linux/err.h>，clang 直接报 implicit-function-declaration。
+            # 按 Aghisna 自带 defconfig 的取值把这几项开回来（作者验证过的组合）。
+            python3 - <<'PY'
+          import re
+          p = "out/.config"
+          s = open(p, encoding="utf-8", errors="replace").read()
+          want = {
+              "CONFIG_BPF_SYSCALL": "y",
+              "CONFIG_CGROUP_BPF": "y",
+              "CONFIG_OVERLAY_FS": "y",
+              "CONFIG_KPROBES": "y",
+          }
+          for k, v in want.items():
+              if re.search(rf"^# {k} is not set$", s, re.M):
+                  s = re.sub(rf"^# {k} is not set$", f"{k}={v}", s, flags=re.M)
+              elif re.search(rf"^{k}=", s, re.M):
+                  s = re.sub(rf"^{k}=.*$", f"{k}={v}", s, flags=re.M)
+              else:
+                  s += f"\n{k}={v}\n"
+              print("forced", k, "=", v)
+          open(p, "w", encoding="utf-8").write(s)
+          PY
             make O=out ARCH=arm64 olddefconfig 2>&1 | tee defconfig.log
             echo "=== verify key options ==="
-            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|LOCALVERSION)=" out/.config || true
+            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|SND_SOC_SDM660_COMMON|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|LOCALVERSION|BPF_SYSCALL|CGROUP_BPF|OVERLAY_FS)=" out/.config || true
           else
             echo "=== stock.config not found, fallback to lavender_defconfig ==="
             make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
