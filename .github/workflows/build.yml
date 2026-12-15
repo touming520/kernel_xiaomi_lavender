@@ -1,6 +1,12 @@
-name: Build Aghisna lavender kernel
+name: Build Predator Stormbreaker 4.4.205 stock + SukiSU (lavender)
 
-# 手动点 Run workflow，或往 a13-cam 分支 push 都会触发
+# 思路变了：不再拿 4.4.302 的 Aghisna 源码去套原厂配置（跨版本调和没完没了），
+# 改为直接编译原厂 boot.img 里那颗内核的源码本体：
+#   原厂版本串 4.4.205-Predator-Stormbreaker-10.0-CAF-g91e6e0f9
+#   → stormbreaker-project/kernel_xiaomi_lavender 的 oldcam-hmp 分支 HEAD 正是 91e6e0f99925ff2f3e0ebb99783cf31b296a6040
+# 配合从 boot.img 里抠出来的原厂 stock.config + 原厂 CI 用的同款 clang 12.0.6，
+# 编译出来的内核 = 原厂内核 + 内置 SukiSU（builtin-new 分支，4.4 走 syscall table 篡改后端，不用改内核源码）。
+
 on:
   workflow_dispatch:
   push:
@@ -9,32 +15,48 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
-      - name: Checkout kernel source (a13-cam)
+      # 自己的仓库（fork）只用来拿 stock.config
+      - name: Checkout workflow repo (for stock.config)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          path: kit
 
-      - name: Install build dependencies
+      # 原厂内核源码，锁定到与版本串 -g91e6e0f9 完全一致的 commit
+      - name: Checkout stock kernel source (91e6e0f9)
+        uses: actions/checkout@v4
+        with:
+          repository: stormbreaker-project/kernel_xiaomi_lavender
+          ref: 91e6e0f99925ff2f3e0ebb99783cf31b296a6040
+          fetch-depth: 1
+          path: src
+
+      - name: Show source commit
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev cpio zip unzip \
-            gcc make perl python3 git curl
-          # proton-clang 需要 libtinfo.so.5；单独尝试装，缺了不中断
-          sudo apt-get install -y libtinfo5 || true
+          cd src
+          git log -1 --format='SOURCE %H %ad %s' --date=short
+          grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION|LOCALVERSION)' Makefile | head
+          ls stock.config 2>/dev/null || true
 
-      - name: Clone proton-clang toolchain
-        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
+      # 原厂 .circleci/build.sh 用的就是 sohamxda7/llvm-stable（默认分支 aosp-12.0.6 = clang 12.0.6）和它的 gcc64/gcc32
+      - name: Clone toolchain (clang 12.0.6 + gcc64 + gcc32)
+        run: |
+          git clone --depth=1 https://github.com/sohamxda7/llvm-stable clang
+          git clone --depth=1 -b gcc64 https://github.com/sohamxda7/llvm-stable gcc
+          git clone --depth=1 -b gcc32 https://github.com/sohamxda7/llvm-stable gcc32
+          ./clang/bin/clang --version | head -1
 
-      - name: Clone AnyKernel3 (lavender branch)
-        run: git clone --depth=1 -b lavender https://github.com/RooGhz720/AnyKernel3 AnyKernel
+      - name: Clone AnyKernel3 + SukiSU
+        run: |
+          git clone --depth=1 -b lavender https://github.com/RooGhz720/AnyKernel3 AnyKernel
+          git clone -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          cd KernelSU && git log -1 --format='SUKISU %H %s'
 
-      # 改 anykernel.sh 两处：
-      # 1) supported.versions=10 - 13 → 10 - 14（不然 AK3 在 Android 14 上直接中止）
-      # 2) ramdisk_compression=lz4-l → none（原厂内核 CONFIG_RD_LZ4 未开，不能解 LZ4 initramfs；
-      #    lz4 重打包会导致内核解不开 ramdisk 而 panic 循环重启）
+      # 改 anykernel.sh 两处（同上次）：
+      # 1) supported.versions=10 - 13 → 10 - 14
+      # 2) ramdisk_compression=lz4-l → none（原厂内核 CONFIG_RD_LZ4 未开，不能解 LZ4 initramfs）
       - name: Patch anykernel.sh
         run: |
           python3 - <<'PY'
@@ -51,108 +73,96 @@ jobs:
                   print(line.strip())
           PY
 
-      # 如果仓库根目录放了 stock.config（从用户 ROM 的 boot.img 里提取的原厂 .config），
-      # 就用它配 4.4.302 源码，恢复相机/指纹/音频/性能等原厂驱动项；
-      # 没放就退回项目自带的 lavender_defconfig。
-      - name: Configure kernel
+      # 集成 SukiSU：等价于官方 kernel/setup.sh builtin-new 做的事
+      # （把 KernelSU/kernel 软链到 drivers/kernelsu，并在 drivers/Makefile、drivers/Kconfig 挂上）
+      - name: Integrate SukiSU into kernel source
+        working-directory: src
         run: |
+          set -e
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "--- drivers/Makefile tail ---"
+          tail -3 drivers/Makefile
+          echo "--- drivers/Kconfig ---"
+          grep -n 'kernelsu' drivers/Kconfig
+          ls -la drivers/kernelsu/Kconfig
+
+      # 配置：原厂 stock.config 原样使用（同一份源码 era，不再做任何跨版本调和），
+      # 只加 SukiSU 两项：
+      #   CONFIG_KSU=y
+      #   CONFIG_KSU_TAMPER_SYSCALL_TABLE=y  ← 官方文档：3.0~4.14 ARM64 推荐，sys_call_table 级篡改，
+      #                                          开了之后 execve/faccessat/newfstatat/reboot 的手工源码补丁全部不用打
+      - name: Configure kernel (stock.config + SukiSU)
+        working-directory: src
+        run: |
+          set -eo pipefail
           mkdir -p out
-          if [ -f stock.config ]; then
-            echo "=== using stock.config (from ROM boot.img) ==="
-            cp stock.config out/.config
-            # 两步调和：
-            # 1) 原厂 4.4.205 配置里没有的选项（Aghisna 4.4.302 源码新增的，如 STUNE_ASSIST），
-            #    olddefconfig 会给默认 n，但源码没做条件编译保护，一关就报错
-            #    （kernel/sched/tune.c 引用 boost_write_wrapper 未定义）。
-            #    所以把自带的 lavender_defconfig 中显式 =y 而原厂配置里查无此项的全补上。
-            # 2) 原厂显式关掉、但源码 stub 分支有缺陷必须开的几项（BPF_SYSCALL 的 stub 用了 ERR_PTR 却没 include err.h）。
-            python3 - <<'PY'
-          import re
-
-          def parse(text):
-              d = {}
-              for line in text.splitlines():
-                  m = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(\S+)", line)
-                  if m:
-                      d[m.group(1)] = m.group(2)
-                      continue
-                  m = re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set", line)
-                  if m:
-                      d[m.group(1)] = "n"
-              return d
-
-          cfg_path = "out/.config"
-          text = open(cfg_path, encoding="utf-8", errors="replace").read()
-          stock = parse(text)
-          agh = parse(open("arch/arm64/configs/lavender_defconfig", encoding="utf-8", errors="replace").read())
-
-          added = []
-          for k, v in agh.items():
-              if v not in ("y", "m"):
-                  continue
-              if stock.get(k) is None:  # 原厂配置里根本没这一项
-                  text += "\n" + k + "=" + v + "\n"
-                  added.append(k)
-          print("added agh-only options:", len(added))
-          print("  " + " ".join(added))
-
-          for k in ("CONFIG_BPF_SYSCALL", "CONFIG_CGROUP_BPF", "CONFIG_OVERLAY_FS", "CONFIG_KPROBES"):
-              if re.search(r"^# " + k + r" is not set$", text, re.M):
-                  text = re.sub(r"^# " + k + r" is not set$", k + "=y", text, flags=re.M)
-              elif re.search(r"^" + k + r"=", text, re.M):
-                  text = re.sub(r"^" + k + r"=.*$", k + "=y", text, flags=re.M)
-              else:
-                  text += "\n" + k + "=y\n"
-              print("forced", k, "= y")
-
-          open(cfg_path, "w", encoding="utf-8").write(text)
-          PY
-            make O=out ARCH=arm64 olddefconfig 2>&1 | tee defconfig.log
-            echo "=== verify key options ==="
-            grep -E "^CONFIG_(CMDLINE|CMDLINE_EXTEND|PSTORE_LAST_KMSG|MODULE_SIG_FORCE|SND_SOC_660|SND_SOC_SDM660_COMMON|FINGERPRINT_FPC1020|FINGERPRINT_GF3208|MSM_PERFORMANCE|STUNE_ASSIST|LOCALVERSION|BPF_SYSCALL|CGROUP_BPF|OVERLAY_FS)=" out/.config || true
+          if [ -f "$GITHUB_WORKSPACE/kit/stock.config" ]; then
+            cp "$GITHUB_WORKSPACE/kit/stock.config" out/.config
+            echo "=== using stock.config (extracted from boot.img) ==="
           else
-            echo "=== stock.config not found, fallback to lavender_defconfig ==="
-            make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
+            cp arch/arm64/configs/lavender-perf_defconfig out/.config
+            echo "=== stock.config not found, fallback to lavender-perf_defconfig ==="
           fi
+          python3 - <<'PY'
+          import re
+          p = "out/.config"
+          t = open(p, encoding="utf-8", errors="replace").read()
 
+          def setv(t, k, v):
+              if re.search(r"^" + k + r"=.*$", t, re.M):
+                  return re.sub(r"^" + k + r"=.*$", k + "=" + v, t, flags=re.M)
+              if re.search(r"^# " + k + r" is not set$", t, re.M):
+                  return re.sub(r"^# " + k + r" is not set$", k + "=" + v, t, flags=re.M)
+              return t + "\n" + k + "=" + v + "\n"
+
+          for k, v in [("CONFIG_KSU", "y"), ("CONFIG_KSU_TAMPER_SYSCALL_TABLE", "y")]:
+              t = setv(t, k, v)
+              print("set", k, "=", v)
+
+          open(p, "w", encoding="utf-8").write(t)
+          PY
+          make O=out ARCH=arm64 olddefconfig 2>&1 | tee "$GITHUB_WORKSPACE/defconfig.log"
+          echo "=== verify key options ==="
+          grep -E "^CONFIG_(KSU|KSU_TAMPER_SYSCALL_TABLE|KSU_HACK_ARM64_BRANCH_LINK|KSU_SUSFS|SECURITY_SELINUX|SECCOMP|KALLSYMS|KALLSYMS_ALL|MODULES|LOCALVERSION|SND_SOC_660|FINGERPRINT_FPC1020|FINGERPRINT_GF3208)=" out/.config || true
+          grep -n "kernelsu" drivers/Makefile drivers/Kconfig || true
+
+      # 完全照抄原厂 .circleci/build.sh 的编译参数
       - name: Build kernel
+        working-directory: src
         run: |
           set -o pipefail
           export ARCH=arm64
           export SUBARCH=arm64
-          export KBUILD_BUILD_HOST=MyLabs
-          export KBUILD_BUILD_USER=Aghsina
-          export PATH="$PWD/clang/bin:$PATH"
+          export KBUILD_BUILD_USER=sohamsen
+          export KBUILD_BUILD_HOST=circleci
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$GITHUB_WORKSPACE/gcc/bin:$GITHUB_WORKSPACE/gcc32/bin:$PATH"
 
           echo "=== toolchain ==="
-          clang --version || true
+          clang --version | head -1
+          which aarch64-linux-android-ld || true
           nproc
 
           echo "=== build ==="
-          make -j"$(nproc)" O=out ARCH=arm64 \
+          make -j"$(nproc)" O=out \
+            ARCH=arm64 \
             CC=clang \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LLVM=1 LLVM_IAS=1 \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            READELF=llvm-readelf \
-            OBJSIZE=llvm-size \
-            V=0 2>&1 | tee build.log
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+            V=0 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
           test -s out/arch/arm64/boot/Image.gz-dtb
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
       - name: Package AnyKernel3 zip
         run: |
-          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel/
+          set -e
+          cp src/out/arch/arm64/boot/Image.gz-dtb AnyKernel/
           cd AnyKernel
           STAMP=$(date +%Y%m%d-%H%M%S)
-          ZIP="Aghisna-lavender-${STAMP}.zip"
+          ZIP="Predator-Stormbreaker-lavender-sukisu-${STAMP}.zip"
           zip -r9 "$ZIP" * -x "$ZIP"
           mkdir -p ../dist
           mv "$ZIP" ../dist/
@@ -162,7 +172,7 @@ jobs:
       - name: Upload kernel zip
         uses: actions/upload-artifact@v4
         with:
-          name: Aghisna-lavender-kernel
+          name: Predator-Stormbreaker-sukisu-kernel
           path: dist/*.zip
           if-no-files-found: error
 
