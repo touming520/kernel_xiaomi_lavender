@@ -1,0 +1,112 @@
+name: Build Aghisna lavender kernel
+
+# 手动点 Run workflow，或往 a13-cam 分支 push 都会触发
+on:
+  workflow_dispatch:
+  push:
+    branches: [ a13-cam ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout kernel source (a13-cam)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip \
+            gcc make perl python3 git curl
+          # proton-clang 需要 libtinfo.so.5；单独尝试装，缺了不中断
+          sudo apt-get install -y libtinfo5 || true
+
+      - name: Clone proton-clang toolchain
+        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
+
+      - name: Clone AnyKernel3 (lavender branch)
+        run: git clone --depth=1 -b lavender https://github.com/RooGhz720/AnyKernel3 AnyKernel
+
+      # 作者的 lavender anykernel.sh 写了 supported.versions=10 - 13，
+      # 装在 Android 14 上会被 AK3 的版本检查直接拦掉，这里放宽到 14
+      - name: Allow Android 14 in anykernel.sh
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "AnyKernel/anykernel.sh"
+          s = open(p, encoding="utf-8").read()
+          s2 = re.sub(r"supported\.versions=[^;\n]*", "supported.versions=10 - 14", s)
+          assert s2 != s, "supported.versions not found"
+          open(p, "w", encoding="utf-8").write(s2)
+          for line in s2.splitlines():
+              if "supported.versions" in line or "kernel.string" in line:
+                  print(line.strip())
+          PY
+
+      - name: Build kernel
+        run: |
+          set -o pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_HOST=MyLabs
+          export KBUILD_BUILD_USER=Aghsina
+          export PATH="$PWD/clang/bin:$PATH"
+
+          echo "=== toolchain ==="
+          clang --version || true
+          nproc
+
+          echo "=== defconfig ==="
+          make O=out ARCH=arm64 lavender_defconfig 2>&1 | tee defconfig.log
+
+          echo "=== build ==="
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            READELF=llvm-readelf \
+            OBJSIZE=llvm-size \
+            V=0 2>&1 | tee build.log
+
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Package AnyKernel3 zip
+        run: |
+          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel/
+          cd AnyKernel
+          STAMP=$(date +%Y%m%d-%H%M%S)
+          ZIP="Aghisna-lavender-${STAMP}.zip"
+          zip -r9 "$ZIP" * -x "$ZIP"
+          mkdir -p ../dist
+          mv "$ZIP" ../dist/
+          ls -lh ../dist
+          unzip -l ../dist/"$ZIP" | head -20
+
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aghisna-lavender-kernel
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload build logs (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build.log
+            defconfig.log
+          if-no-files-found: ignore
